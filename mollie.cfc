@@ -38,6 +38,8 @@
 		<cfargument name="sequenceType" type="string" default="oneoff" required="false"/>
 		<cfargument name="customerId" type="string" default="" required="false"/>
 		<cfargument name="mandateId" type="string" default="" required="false"/>
+		<cfargument name="captureMode" type="string" required="false" hint="automatic | manual"/>
+		<cfargument name="captureDelay" type="string" required="false" hint="e.g. '8 hours' or '2 days', max 7 days"/>
 
 		<cfset response = this.GetNewResponse()/>
 		<cfset response.success = true/>
@@ -53,6 +55,12 @@
 		dataFields.Globals[ "redirectUrl" ] = arguments.redirectUrl;
 		if ( structKeyExists( arguments, "webhookUrl" ) ) {
 			dataFields.Globals[ "webhookUrl" ] = arguments.webhookUrl;
+		}
+		if ( structKeyExists( arguments, "captureMode" ) ) {
+			dataFields.Globals[ "captureMode" ] = arguments.captureMode;
+		}
+		if ( structKeyExists( arguments, "captureDelay" ) ) {
+			dataFields.Globals[ "captureDelay" ] = arguments.captureDelay;
 		}
 		if ( structKeyExists( arguments, "locale" ) ) {
 			dataFields.Globals[ "locale" ] = arguments.locale;
@@ -226,6 +234,43 @@
 		</cftry>
 		<cfreturn response/>
 	</cffunction>
+	<cffunction
+		name      ="releaseAuthorization"
+		localmode ="modern"
+		access    ="public"
+		output    ="false"
+		returntype="any"
+		hint      ="Releases the remaining authorization of a manual-capture payment. Mollie answers 202 with an empty body, in which case data stays empty."
+	>
+		<cfargument name="paymentId" type="string" required="true"/>
+
+		<cfset response = this.GetNewResponse()/>
+		<cfset response.success = true/>
+
+		<cftry>
+			<cfhttp
+				result ="mollieresult"
+				method ="POST"
+				timeout="30"
+				charset="utf-8"
+				url    ="#variables.instance.baseUrl#/payments/#arguments.paymentId#/release-authorization"
+			>
+				<cfhttpparam type="header" name="Authorization" value="Bearer #variables.instance.key#"/>
+				<cfhttpparam type="header" name="Content-Type" value="application/json"/>
+				<cfhttpparam type="body" name="field" value="{}"/>
+			</cfhttp>
+			<cfif len( trim( mollieresult.filecontent ) )>
+				<cfset response.data = deserializeJSON( mollieresult.filecontent )/>
+			</cfif>
+			<cfcatch type="any">
+				<cfset response.success = false/>
+				<cfset response.error = cfcatch.message/>
+
+				<cflog file="mollie" text="Error in releaseAuthorization: #serializeJSON( cfcatch )#"/>
+			</cfcatch>
+		</cftry>
+		<cfreturn response/>
+	</cffunction>
 	<cffunction name="listPayments" localmode="modern" access="public" output="false" returntype="any" hint="">
 		<cfargument name="from" type="string" required="false"/>
 		<cfargument name="limit" type="numeric" required="false"/>
@@ -363,6 +408,137 @@
 		</cftry>
 		<cfreturn response/>
 	</cffunction>
+	<!--- ******************************* CAPTURES API ****************************** --->
+	<cffunction name="createCapture" localmode="modern" access="public" output="false" returntype="any" hint="">
+		<cfargument name="paymentId" type="string" required="true"/>
+		<cfargument name="currency" type="string" required="false" hint="Pass together with value for a partial capture"/>
+		<cfargument name="value" type="string" required="false" hint="Pass together with currency for a partial capture"/>
+		<cfargument name="description" type="string" required="false"/>
+		<cfargument name="metadata" type="array" required="false"/>
+
+		<cfset response = this.GetNewResponse()/>
+		<cfset response.success = true/>
+
+		<cfscript>
+		dataFields              = {};
+		dataFields[ "Globals" ] = {};
+		// amount is only sent when both parts are present; without it Mollie captures the full authorized amount
+		if ( structKeyExists( arguments, "currency" ) AND structKeyExists( arguments, "value" ) ) {
+			dataFields.Globals[ "amount" ]          = {};
+			dataFields.Globals.amount[ "currency" ] = arguments.currency;
+			dataFields.Globals.amount[ "value" ]    = numberFormat( arguments.value, "9.00" );
+		}
+		if ( structKeyExists( arguments, "description" ) ) {
+			dataFields.Globals[ "description" ] = arguments.description;
+		}
+		if ( structKeyExists( arguments, "metadata" ) ) {
+			if ( arguments.metadata.len() GT 0 ) {
+				dataFields.Globals[ "metadata" ] = [];
+				for ( currentIndex in arguments.metadata ) {
+					dataFields.Globals[ "metadata" ].append( currentIndex );
+				}
+			}
+		}
+		messageBody = serializeJSON( dataFields.Globals );
+		</cfscript>
+
+		<cftry>
+			<cfhttp
+				result ="mollieresult"
+				method ="POST"
+				timeout="30"
+				charset="utf-8"
+				url    ="#variables.instance.baseUrl#/payments/#arguments.paymentId#/captures"
+			>
+				<cfhttpparam type="header" name="Authorization" value="Bearer #variables.instance.key#"/>
+				<cfhttpparam type="header" name="Content-Type" value="application/json"/>
+				<cfhttpparam type="body" name="field" value="#messageBody#"/>
+			</cfhttp>
+			<cfset response.data = deserializeJSON( mollieresult.filecontent )/>
+			<cfcatch type="any">
+				<cfset response.success = false/>
+				<cfset response.error = cfcatch.message/>
+
+				<cflog file="mollie" text="Error in createCapture: #serializeJSON( cfcatch )#"/>
+			</cfcatch>
+		</cftry>
+		<cfreturn response/>
+	</cffunction>
+
+	<cffunction name="getCapture" localmode="modern" access="public" output="false" returntype="any" hint="">
+		<cfargument name="paymentId" type="string" required="true"/>
+		<cfargument name="captureId" type="string" required="true"/>
+		<cfargument name="embed" type="string" required="false" hint="payment"/>
+
+		<cfset response = this.GetNewResponse()/>
+		<cfset response.success = true/>
+		<cftry>
+			<cfhttp
+				result ="mollieresult"
+				method ="GET"
+				charset="utf-8"
+				url    ="#variables.instance.baseUrl#/payments/#arguments.paymentId#/captures/#arguments.captureId#"
+			>
+				<cfhttpparam type="header" name="Authorization" value="Bearer #variables.instance.key#"/>
+				<cfif structKeyExists( arguments, "embed" )>
+					<cfhttpparam type="url" name="embed" value="#arguments.embed#"/>
+				</cfif>
+			</cfhttp>
+			<cfset response.data = deserializeJSON( mollieresult.filecontent )/>
+			<cfcatch type="any">
+				<cfset response.success = false/>
+				<cfset response.error = cfcatch.message/>
+
+				<cflog file="mollie" text="Error in getCapture: #serializeJSON( cfcatch )#"/>
+			</cfcatch>
+		</cftry>
+		<cfreturn response/>
+	</cffunction>
+
+	<cffunction name="listCaptures" localmode="modern" access="public" output="false" returntype="any" hint="">
+		<cfargument name="paymentId" type="string" required="true"/>
+		<cfargument name="from" type="string" required="false"/>
+		<cfargument name="limit" type="numeric" required="false"/>
+		<cfargument name="embed" type="string" required="false" hint="payment"/>
+		<cfargument name="fullurl" type="string" required="false" default=""/>
+
+		<cfset response = this.GetNewResponse()/>
+		<cfset response.success = true/>
+		<cftry>
+			<cfif arguments.fullurl NEQ "">
+				<cfhttp result="mollieresult" method="GET" charset="utf-8" url="#arguments.fullurl#">
+					<cfhttpparam type="header" name="Authorization" value="Bearer #variables.instance.key#"/>
+				</cfhttp>
+			<cfelse>
+				<cfhttp
+					result ="mollieresult"
+					method ="GET"
+					charset="utf-8"
+					url    ="#variables.instance.baseUrl#/payments/#arguments.paymentId#/captures"
+				>
+					<cfhttpparam type="header" name="Authorization" value="Bearer #variables.instance.key#"/>
+					<cfif structKeyExists( arguments, "from" )>
+						<cfhttpparam type="url" name="from" value="#arguments.from#"/>
+					</cfif>
+					<cfif structKeyExists( arguments, "limit" )>
+						<cfhttpparam type="url" name="limit" value="#arguments.limit#"/>
+					</cfif>
+					<cfif structKeyExists( arguments, "embed" )>
+						<cfhttpparam type="url" name="embed" value="#arguments.embed#"/>
+					</cfif>
+				</cfhttp>
+			</cfif>
+			<cfset response.data = deserializeJSON( mollieresult.filecontent )/>
+			<cfcatch type="any">
+				<cfset response.success = false/>
+				<cfset response.error = cfcatch.message/>
+
+				<cflog file="mollie" text="Error in listCaptures: #serializeJSON( cfcatch )#"/>
+			</cfcatch>
+		</cftry>
+		<cfreturn response/>
+	</cffunction>
+
 	<!--- ******************************* REFUNDS API ****************************** --->
 	<cffunction name="createRefund" localmode="modern" access="public" output="false" returntype="any" hint="">
 		<cfargument name="paymentId" type="string" required="true"/>
@@ -825,6 +1001,8 @@
 		<cfargument name="locale" type="string" required="false"/>
 		<cfargument name="metadata" type="array" required="false"/>
 		<cfargument name="method" type="string" required="false"/>
+		<cfargument name="captureMode" type="string" required="false" hint="automatic | manual"/>
+		<cfargument name="captureDelay" type="string" required="false" hint="e.g. '8 hours' or '2 days', max 7 days"/>
 		<cfset response = this.GetNewResponse()/>
 		<cfset response.success = true/>
 		<cfscript>
@@ -837,6 +1015,12 @@
 		dataFields.Globals[ "description" ] = arguments.description;
 		if ( structKeyExists( arguments, "redirectUrl" ) ) {
 			dataFields.Globals[ "redirectUrl" ] = arguments.redirectUrl;
+		}
+		if ( structKeyExists( arguments, "captureMode" ) ) {
+			dataFields.Globals[ "captureMode" ] = arguments.captureMode;
+		}
+		if ( structKeyExists( arguments, "captureDelay" ) ) {
+			dataFields.Globals[ "captureDelay" ] = arguments.captureDelay;
 		}
 		if ( structKeyExists( arguments, "sequenceType" ) ) {
 			dataFields.Globals[ "sequenceType" ] = arguments.sequenceType;
